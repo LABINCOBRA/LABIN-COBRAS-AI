@@ -298,6 +298,8 @@ function vc(e){if(S.view==='calendario'||S.view==='alertas')return ca(e);if(S.vi
  render()}
 /* carteras */
 let CART=[];try{CART=JSON.parse(localStorage.getItem('lc_cart'))||[]}catch(e){}
+/* quita filas de resumen leídas como clientes por versiones anteriores */
+CART.forEach(c=>c.rows=c.rows.filter(r=>r.nit||r.asesor||r.gestor!=='(sin gestor)'||(r.fac||[]).length));
 const C={a:null,b:null,na:'',nb:'',res:null,asg:{},open:null};
 const p2=n=>String(n).padStart(2,'0'),ymd=d=>d?`${d.getFullYear()}-${p2(d.getMonth()+1)}-${p2(d.getDate())}`:'',fd=s=>s?s.split('-').reverse().join('/'):'';
 const fq=n=>'Q'+n.toLocaleString('es-GT',{minimumFractionDigits:2,maximumFractionDigits:2});
@@ -310,7 +312,7 @@ function parseA(R){let h=-1,m={};
  if(h<0)throw new Error('No encontré la fila de encabezados (NIT, Cliente, Vencidos, Corriente, Total) en la cartera consolidada.');
  let corte='';for(let i=0;i<h;i++)for(const c of R[i]){const t=String(c).match(/al\s+(\d{1,2})\/(\d{1,2})\/(\d{4})/i);if(t)corte=`${t[3]}-${p2(t[2])}-${p2(t[1])}`}
  if(!corte)corte=ymd(new Date());
- const rows=[];for(let i=h+1;i<R.length;i++){const r=R[i],cl=String(r[m.cliente]||'').trim();if(!cl||norm(cl).startsWith('total'))continue;
+ const rows=[];for(let i=h+1;i<R.length;i++){const r=R[i],cl=String(r[m.cliente]||'').trim();const nr=r.map(norm);if(nr.includes('vencidos')&&nr.includes('total'))break;if(!['nit','gestor','asesor'].some(x=>String(r[m[x]]??'').trim()))continue;if(!cl||norm(cl).startsWith('total'))continue;
   const venc=num(r[m.vencidos])||0,corr=num(r[m.corriente])||0,t=num(r[m.total]);const nit=String(r[m.nit]||'').trim();
   rows.push({gestor:String(r[m.gestor]||'').trim()||'(sin gestor)',asesor:String(r[m.asesor]||'').trim(),nit,k:key(nit),cliente:cl,venc,corr,total:isNaN(t)?venc+corr:t})}
  if(!rows.length)throw new Error('La cartera consolidada no tiene clientes.');return{corte,rows}}
@@ -706,7 +708,7 @@ function localCard(){return `<div class="card" style="margin-bottom:14px"><h3>Se
 /* fase de pruebas + LABIN AI */
 let CFG={pruebas:true};try{const x=JSON.parse(localStorage.getItem('lc_cfg'));if(x&&typeof x==='object')CFG=x}catch(e){}
 function pruebaCard(){return `<div class="banner"><label style="margin:0;display:flex;gap:8px;align-items:center;font-weight:600"><input type="checkbox" style="width:auto" ${CFG.pruebas?'checked':''} onchange="CFG.pruebas=this.checked;try{localStorage.setItem('lc_cfg',JSON.stringify(CFG))}catch(e){}render()"> Fase de pruebas: permitir que las cobradoras suban sus propias carteras</label><span style="color:var(--mut);font-size:12px">Lo que suba cada cobradora queda asignado a ella automáticamente. Desactívelo cuando termine la fase de pruebas.</span></div>`}
-const IA={out:'',busy:false,q:''};
+const IA={out:'',busy:false,q:'',loc:false};
 function prio(){const td=ymd(new Date()),g={};
  evs().forEach(e=>{const d=diff(e.ven,td),o=g[e.id]||(g[e.id]={id:e.id,cli:e.cli,own:e.own,tot:0,venc:0,dmax:0,dmin:999,sg:e.sg,seg:e.seg});o.tot+=e.saldo;if(d<0){o.venc+=e.saldo;o.dmax=Math.max(o.dmax,-d)}else o.dmin=Math.min(o.dmin,d)});
  return Object.values(g).map(o=>{const f=ficha(o.id),R=[];let s=0;
@@ -719,14 +721,28 @@ function prio(){const td=ymd(new Date()),g={};
   s=Math.min(100,Math.round(s));return{...o,s,R,nv:s>=60?'Alta':s>=35?'Media':'Baja'}}).sort((a,b)=>b.s-a.s)}
 async function aiAsk(prompt){
  if(window.LOCAL_SERVER){const r=await fetch('/api/ai',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({prompt})}),j=await r.json();if(!j.ok)throw new Error(j.msg||'Error de la IA');return j.text}
- const s=window.claude?await window.claude.use('sample'):null;if(!s)throw new Error('La IA no está disponible en esta vista.');const r=await s(prompt);return r.text}
+ if(CFG.aiUrl){const r=await fetch(CFG.aiUrl,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({prompt})}),j=await r.json();if(!j.ok)throw new Error(j.msg||'Error de la IA');return j.text}
+ const s=window.claude?await window.claude.use('sample'):null;if(!s){const e=new Error('La IA no está disponible en esta vista.');e.noai=true;throw e}const r=await s(prompt);return r.text}
+function iaLocal(k,P){const td=ymd(new Date()),adm=S.role==='admin'||S.role==='sup',mine=p=>adm||p.byU===S.user||(p.ou||[]).includes(S.user);
+ const line=(o,i)=>`${i+1}. ${o.cli} - prioridad ${o.nv} (${o.s}/100) - saldo ${fq(o.tot)}${o.venc>0?' (vencido '+fq(o.venc)+')':''}\n   Motivo: ${o.R.join('; ')}`;
+ if(k==='q'){const q=IA.q.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'');
+  if(/pag|abon|cobr/.test(q)&&/hoy|dia de hoy/.test(q)){const L=PAG.filter(x=>mine(x)&&x.fecha===td&&x.est==='Aplicado');
+   if(!L.length)return `Hoy (${fd(td)}) no hay pagos aplicados registrados.`;
+   const cl=[...new Set(L.map(x=>x.cliente))];return `Hoy (${fd(td)}) hay ${L.length} pago(s) aplicado(s) de ${cl.length} cliente(s), por un total de ${fq(L.reduce((a,x)=>a+x.total,0))}:\n`+L.map(x=>`- ${x.cliente}: ${fq(x.total)} (${x.metodo})`).join('\n')}
+  if(/vencid|atras|mora/.test(q)){const V=P.filter(o=>o.venc>0);if(!V.length)return 'No hay clientes con saldo vencido.';return `Hay ${V.length} cliente(s) con saldo vencido, por ${fq(V.reduce((a,o)=>a+o.venc,0))} en total. Los de mayor prioridad:\n`+V.slice(0,8).map(line).join('\n')}
+  if(/saldo|total|cartera|cuanto/.test(q))return `Su cartera tiene ${P.length} cliente(s) con saldo pendiente, por ${fq(P.reduce((a,o)=>a+o.tot,0))} en total, de los cuales ${fq(P.reduce((a,o)=>a+o.venc,0))} están vencidos.`;
+  if(/primero|llamar|contactar|prioridad|quien/.test(q))return 'Orden sugerido para contactar:\n'+P.slice(0,5).map(line).join('\n');
+  return 'Puedo responder preguntas sobre: pagos de hoy, saldos vencidos, saldo total de la cartera y a quién contactar primero.'}
+ const nm=S.name||'su asesor';
+ const msg=o=>`Buen día, le saluda ${nm} del departamento de Créditos y Cobros de Labindustrias, S.A. Le recordamos ${o.venc>0?'su saldo vencido de '+fq(o.venc):'su saldo pendiente de '+fq(o.tot)}. Quedamos atentos para coordinar su pago. Gracias.`;
+ return `Resumen del día - ${fd(td)}\n\nOrden sugerido para contactar:\n`+P.slice(0,12).map(line).join('\n')+'\n\nMensaje sugerido para los tres primeros:\n'+P.slice(0,3).map((o,i)=>`${i+1}. ${o.cli}: "${msg(o)}"`).join('\n')}
 async function iaRun(k){const P=prio().slice(0,12);if(!P.length)return toast('No hay clientes con saldo para analizar.');
  if(k==='q'&&!IA.q.trim())return toast('Escriba su pregunta.');
  const ctx=P.map((o,i)=>`${i+1}. ${o.cli} | prioridad ${o.nv} (${o.s}/100) | saldo ${fq(o.tot)} | vencido ${fq(o.venc)} | ${o.R.join('; ')}`).join('\n');
  const tarea=k==='q'?'Responde esta pregunta usando solo los datos: '+IA.q.trim():'Redacta el resumen del día: el orden sugerido para contactar a los clientes, el motivo de cada uno y un mensaje corto y cordial sugerido para los tres primeros.';
  const prompt=`Eres LABIN AI, asistente del departamento de Créditos y Cobros de Labindustrias, S.A. (Guatemala, montos en quetzales). Responde en español, claro y breve. Solo sugieres: no confirmas pagos, no cambias fechas ni montos, y la decisión final es de la persona. Explica el porqué de cada recomendación con los datos dados; si falta información, dilo.\nFecha de hoy: ${fd(ymd(new Date()))}\nClientes ordenados por prioridad calculada:\n${ctx}\n\nTarea: ${tarea}`;
  IA.busy=true;IA.out='';render();
- try{IA.out=await aiAsk(prompt)}catch(e){toast((e&&e.message)||'No se pudo consultar la IA.')}
+ IA.loc=false;try{IA.out=await aiAsk(prompt)}catch(e){if(e&&e.noai){IA.out=iaLocal(k,P);IA.loc=true}else toast((e&&e.message)||'No se pudo consultar la IA.')}
  IA.busy=false;render()}
 function ia(){const P=prio(),top=P.slice(0,15),cl=clientes().filter(c=>c.actual&&c.total>0),rows=(CART.length?CART[CART.length-1].rows:[]).filter(r=>S.role!=='cob'||r.owner===S.user);
  const dq=[['Sin teléfono válido',cl.filter(c=>!telOk(String(ficha(c.id).tel||''))).length],['Sin detalle de facturas',rows.filter(noDet).length],['Con diferencias de importación',rows.filter(isDif).length]];
@@ -737,7 +753,7 @@ function ia(){const P=prio(),top=P.slice(0,15),cl=clientes().filter(c=>c.actual&
  <div class="card"><h3>Resumen y preguntas con IA</h3><p style="color:var(--mut);margin:-6px 0 12px">Se envían a la IA los nombres, saldos y motivos de los 12 clientes más prioritarios. No se envían teléfonos ni correos.</p>
  <div style="display:flex;gap:10px;flex-wrap:wrap"><button class="btn" style="width:auto;margin:0" onclick="iaRun('r')" ${IA.busy?'disabled':''}>${IA.busy?'Consultando…':'Generar resumen del día'}</button></div>
  <label for="ia_q">O pregunte algo sobre su cartera</label><input id="ia_q" value="${esc(IA.q)}" oninput="IA.q=this.value" placeholder="Ej.: ¿A quién debo llamar primero esta mañana y por qué?"><button class="btn" style="width:auto;margin:12px 0 0;background:var(--navy2)" onclick="iaRun('q')" ${IA.busy?'disabled':''}>Preguntar</button>
- ${IA.out?`<div style="margin-top:16px;padding:14px;border:1px solid var(--line);border-radius:10px;white-space:pre-wrap;line-height:1.6">${esc(IA.out)}</div><p style="color:var(--mut);font-size:12px;margin:8px 0 0">Respuesta generada por IA: revísela antes de actuar.</p>`:''}</div>`}
+ ${IA.out?`<div style="margin-top:16px;padding:14px;border:1px solid var(--line);border-radius:10px;white-space:pre-wrap;line-height:1.6">${esc(IA.out)}</div><p style="color:var(--mut);font-size:12px;margin:8px 0 0">${IA.loc?'Revise la información antes de actuar.':'Respuesta generada por IA: revísela antes de actuar.'}</p>`:''}</div>`}
 </script>
 </body>
 </html>
